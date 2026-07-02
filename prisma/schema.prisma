@@ -1,0 +1,176 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  user
+  admin
+  super_admin
+}
+
+enum BookingStatus {
+  pending
+  confirmed
+  cancelled
+  completed
+  no_show
+}
+
+enum NotificationType {
+  booking_created
+  booking_confirmed
+  booking_cancelled
+  booking_completed
+  booking_no_show
+  role_changed
+  system
+}
+
+enum AuditAction {
+  create_booking
+  confirm_booking
+  cancel_booking
+  complete_booking
+  mark_no_show
+  create_user
+  update_user
+  change_role
+  update_table
+  update_slot_rule
+}
+
+model User {
+  id             String        @id @default(cuid())
+  email          String        @unique
+  name           String?
+  passwordHash   String
+  role           UserRole      @default(user)
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+  bookings       Booking[]     @relation("UserBookings")
+  notifications  Notification[]
+  auditEntries   AuditLog[]    @relation("AuditActor")
+  changedRoles   RoleChange[]  @relation("RoleChangeActor")
+  receivedRoles  RoleChange[]  @relation("RoleChangeTarget")
+  cancelledBookings Booking[]  @relation("BookingCancelledBy")
+  sessions       Session[]
+}
+
+model Table {
+  id            String    @id @default(cuid())
+  name          String
+  capacity      Int
+  isActive      Boolean   @default(true)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  bookings      Booking[]
+
+  @@unique([name])
+}
+
+model Slot {
+  id            String    @id @default(cuid())
+  startsAt      DateTime
+  endsAt        DateTime
+  isBookable    Boolean   @default(true)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  bookings      Booking[]
+
+  @@unique([startsAt, endsAt])
+}
+
+model Booking {
+  id             String        @id @default(cuid())
+  userId         String
+  tableId        String
+  slotId         String
+  guestCount     Int
+  status         BookingStatus @default(pending)
+  startsAt       DateTime
+  endsAt         DateTime
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+  cancelledAt    DateTime?
+  cancelledById  String?
+  confirmedAt    DateTime?
+  completedAt    DateTime?
+  noShowAt       DateTime?
+  note           String?
+  user           User          @relation("UserBookings", fields: [userId], references: [id], onDelete: Cascade)
+  table          Table         @relation(fields: [tableId], references: [id], onDelete: Restrict)
+  slot           Slot          @relation(fields: [slotId], references: [id], onDelete: Restrict)
+  cancelledBy    User?         @relation("BookingCancelledBy", fields: [cancelledById], references: [id], onDelete: SetNull)
+  auditEntries   AuditLog[]
+  notifications  Notification[] @relation("BookingNotifications")
+
+  @@index([userId, startsAt])
+  @@index([tableId, startsAt, endsAt])
+  @@index([status, startsAt])
+  @@unique([tableId, startsAt, endsAt])
+}
+
+model Notification {
+  id            String           @id @default(cuid())
+  userId        String
+  type          NotificationType
+  title         String
+  body          String
+  isRead        Boolean          @default(false)
+  createdAt     DateTime         @default(now())
+  readAt        DateTime?
+  bookingId     String?
+  user          User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  booking       Booking?         @relation("BookingNotifications", fields: [bookingId], references: [id], onDelete: SetNull)
+
+  @@index([userId, isRead, createdAt])
+}
+
+model AuditLog {
+  id            String       @id @default(cuid())
+  actorId       String?
+  bookingId     String?
+  action        AuditAction
+  entityType    String
+  entityId      String
+  before        Json?
+  after         Json?
+  metadata      Json?
+  createdAt     DateTime     @default(now())
+  actor         User?        @relation("AuditActor", fields: [actorId], references: [id], onDelete: SetNull)
+  booking       Booking?     @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+
+  @@index([entityType, entityId, createdAt])
+  @@index([actorId, createdAt])
+}
+
+model RoleChange {
+  id            String    @id @default(cuid())
+  actorId       String?
+  targetId      String
+  fromRole      UserRole
+  toRole        UserRole
+  reason        String?
+  createdAt     DateTime  @default(now())
+  actor         User?     @relation("RoleChangeActor", fields: [actorId], references: [id], onDelete: SetNull)
+  target        User      @relation("RoleChangeTarget", fields: [targetId], references: [id], onDelete: Cascade)
+
+  @@index([targetId, createdAt])
+}
+
+model Session {
+  id            String    @id @default(cuid())
+  userId        String
+  sessionToken  String    @unique
+  expiresAt     DateTime
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, expiresAt])
+}
