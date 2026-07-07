@@ -384,6 +384,67 @@ async function loadBookingOrThrow(tx: Tx, bookingId: string) {
   return booking;
 }
 
+export async function changeUserRole(input: {
+  actor: BookingActor;
+  targetUserId: string;
+  toRole: UserRole;
+}) {
+  assertRole(input.actor, [UserRole.super_admin], "Управлять ролями может только суперадминистратор.");
+
+  if (input.toRole === UserRole.super_admin) {
+    throw new BookingServiceError("FORBIDDEN", "Нельзя назначить роль суперадминистратора.");
+  }
+
+  const target = await prisma.user.findUnique({ where: { id: input.targetUserId } });
+  if (!target) {
+    throw new BookingServiceError("NOT_FOUND", "Пользователь не найден.");
+  }
+
+  if (target.role === UserRole.super_admin) {
+    throw new BookingServiceError("FORBIDDEN", "Нельзя изменить роль суперадминистратора.");
+  }
+
+  if (target.role === input.toRole) {
+    throw new BookingServiceError("CONFLICT", "Пользователь уже имеет эту роль.");
+  }
+
+  await prisma.$transaction(async (tx) => {
+    await tx.user.update({
+      where: { id: target.id },
+      data: { role: input.toRole },
+    });
+
+    await tx.roleChange.create({
+      data: {
+        actorId: input.actor.id,
+        targetId: target.id,
+        fromRole: target.role,
+        toRole: input.toRole,
+      },
+    });
+
+    await tx.auditLog.create({
+      data: {
+        actorId: input.actor.id,
+        action: AuditAction.change_role,
+        entityType: "User",
+        entityId: target.id,
+        before: { role: target.role },
+        after: { role: input.toRole },
+      },
+    });
+
+    await tx.notification.create({
+      data: {
+        userId: target.id,
+        type: NotificationType.role_changed,
+        title: "Роль изменена",
+        body: `Ваша роль изменена на: ${input.toRole === UserRole.admin ? "Администратор" : "Пользователь"}.`,
+      },
+    });
+  });
+}
+
 function assertRole(actor: BookingActor, allowed: readonly UserRole[], message: string) {
   if (!allowed.includes(actor.role)) {
     throw new BookingServiceError("FORBIDDEN", message);

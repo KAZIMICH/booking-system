@@ -26,16 +26,12 @@ test("admin and user can complete the booking flow end to end", async () => {
   try {
     const slotStart = new Date();
     slotStart.setDate(slotStart.getDate() + 2);
-    slotStart.setHours(13, 0, 0, 0);
+    slotStart.setHours(12, 0, 0, 0);
 
-    const initialEnd = new Date(slotStart);
-    initialEnd.setHours(initialEnd.getHours() + 2);
+    const initialEnd = new Date(slotStart.getTime() + 90 * 60 * 1000);
 
-    const updatedStart = new Date(slotStart);
-    updatedStart.setHours(updatedStart.getHours() + 1);
-
-    const updatedEnd = new Date(initialEnd);
-    updatedEnd.setHours(updatedEnd.getHours() + 1);
+    const updatedStart = new Date(slotStart.getTime() + 90 * 60 * 1000);
+    const updatedEnd = new Date(updatedStart.getTime() + 90 * 60 * 1000);
 
     const slotForm = new FormData();
     slotForm.set("account", "admin");

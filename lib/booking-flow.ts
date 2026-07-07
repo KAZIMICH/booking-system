@@ -6,7 +6,7 @@ import {
   type UserRole,
 } from "@prisma/client";
 
-import { BookingServiceError, cancelBookingAsAdmin, confirmBooking, createBooking } from "./booking-service";
+import { BookingServiceError, cancelBookingAsAdmin, cancelOwnBooking, changeUserRole, confirmBooking, createBooking, markBookingCompleted, markBookingNoShow } from "./booking-service";
 import { prisma } from "./prisma";
 
 export { BookingServiceError } from "./booking-service";
@@ -20,10 +20,13 @@ const accountEmailBySlug: Record<AccountSlug, string> = {
   super_admin: "superadmin@verdemarea.local",
 };
 
-const horizonDays = 7;
+const horizonDays = 14;
+const SLOT_DURATION_MS = 90 * 60 * 1000;
+const BOOKING_START_HOUR = 12;
+const BOOKING_END_HOUR = 21;
 const activeStatuses = [BookingStatus.pending, BookingStatus.confirmed];
 
-export type DashboardAccount = User & { slug: AccountSlug };
+export type DashboardAccount = Omit<User, "passwordHash"> & { slug: AccountSlug };
 
 export type DashboardData = {
   account: DashboardAccount;
@@ -46,6 +49,20 @@ export type DashboardData = {
     isRead: boolean;
     createdAt: Date;
   }>;
+  users?: Array<{
+    id: string;
+    email: string;
+    name: string | null;
+    role: UserRole;
+  }>;
+  auditLog?: Array<{
+    id: string;
+    action: string;
+    entityType: string;
+    entityId: string;
+    createdAt: Date;
+    actor: { email: string; name: string | null } | null;
+  }>;
 };
 
 export async function loadAccount(accountSlug: string | null | undefined) {
@@ -53,6 +70,7 @@ export async function loadAccount(accountSlug: string | null | undefined) {
   const email = accountEmailBySlug[slug];
   const user = await prisma.user.findUnique({
     where: { email },
+    select: { id: true, email: true, name: true, role: true, createdAt: true, updatedAt: true },
   });
 
   if (!user) {
@@ -62,9 +80,26 @@ export async function loadAccount(accountSlug: string | null | undefined) {
   return { ...user, slug } satisfies DashboardAccount;
 }
 
-export async function getDashboardData(accountSlug: string | null | undefined): Promise<DashboardData> {
+export async function getDashboardData(
+  accountSlug: string | null | undefined,
+  filters?: { status?: string; date?: string },
+): Promise<DashboardData> {
   const account = await loadAccount(accountSlug);
-  const [slots, bookings, notifications] = await Promise.all([
+
+  const bookingWhere: Record<string, unknown> =
+    account.role === "user" ? { userId: account.id } : {};
+
+  if (account.role !== "user" && filters?.status) {
+    bookingWhere.status = filters.status;
+  }
+  if (account.role !== "user" && filters?.date) {
+    const day = new Date(filters.date);
+    const next = new Date(filters.date);
+    next.setDate(next.getDate() + 1);
+    bookingWhere.startsAt = { gte: day, lt: next };
+  }
+
+  const [slots, bookings, notifications, activeTableCount] = await Promise.all([
     prisma.slot.findMany({
       where: {
         startsAt: {
@@ -81,7 +116,7 @@ export async function getDashboardData(accountSlug: string | null | undefined): 
       },
     }),
     prisma.booking.findMany({
-      where: account.role === "user" ? { userId: account.id } : {},
+      where: bookingWhere,
       orderBy: { startsAt: "asc" },
       include: {
         table: true,
@@ -92,6 +127,7 @@ export async function getDashboardData(accountSlug: string | null | undefined): 
       where: { userId: account.id },
       orderBy: { createdAt: "desc" },
     }),
+    prisma.table.count({ where: { isActive: true } }),
   ]);
 
   const mappedSlots = slots.map(({ bookings: slotBookings, ...slot }) => ({
@@ -99,10 +135,29 @@ export async function getDashboardData(accountSlug: string | null | undefined): 
     activeBookingCount: slotBookings.length,
   }));
 
+  const isAdmin = account.role === "admin" || account.role === "super_admin";
+
+  const [users, auditLog] = await Promise.all([
+    account.role === "super_admin"
+      ? prisma.user.findMany({
+          where: { role: { not: "super_admin" } },
+          select: { id: true, email: true, name: true, role: true },
+          orderBy: { createdAt: "asc" },
+        })
+      : Promise.resolve(undefined),
+    isAdmin
+      ? prisma.auditLog.findMany({
+          orderBy: { createdAt: "desc" },
+          take: 50,
+          include: { actor: { select: { email: true, name: true } } },
+        })
+      : Promise.resolve(undefined),
+  ]);
+
   return {
     account,
     slots: mappedSlots,
-    availableSlots: mappedSlots.filter((slot) => slot.isBookable && slot.activeBookingCount === 0),
+    availableSlots: mappedSlots.filter((slot) => slot.isBookable && slot.activeBookingCount < activeTableCount && isValidSlotWindow(slot.startsAt, slot.endsAt)),
     bookings: bookings.map((booking) => ({
       id: booking.id,
       status: booking.status,
@@ -120,7 +175,25 @@ export async function getDashboardData(accountSlug: string | null | undefined): 
       isRead: notification.isRead,
       createdAt: notification.createdAt,
     })),
+    users,
+    auditLog: auditLog?.map((entry) => ({
+      id: entry.id,
+      action: entry.action,
+      entityType: entry.entityType,
+      entityId: entry.entityId,
+      createdAt: entry.createdAt,
+      actor: entry.actor,
+    })),
   };
+}
+
+export async function changeUserRoleForAccount(accountSlug: string, targetUserId: string, toRole: string) {
+  const account = await loadAccount(accountSlug);
+  await changeUserRole({
+    actor: { id: account.id, role: account.role },
+    targetUserId,
+    toRole: toRole as UserRole,
+  });
 }
 
 export async function createAdminSlot(accountSlug: string, form: FormData) {
@@ -223,7 +296,28 @@ export async function changeBookingStatus(accountSlug: string, form: FormData) {
     return;
   }
 
+  if (nextStatus === BookingStatus.completed) {
+    await markBookingCompleted({
+      actor: { id: account.id, role: account.role },
+      bookingId,
+    });
+    return;
+  }
+
+  if (nextStatus === BookingStatus.no_show) {
+    await markBookingNoShow({
+      actor: { id: account.id, role: account.role },
+      bookingId,
+    });
+    return;
+  }
+
   throw new BookingServiceError("INVALID_TRANSITION", "Этот переход статуса не поддерживается.");
+}
+
+export async function cancelUserBooking(accountSlug: string, bookingId: string) {
+  const account = await loadAccount(accountSlug);
+  await cancelOwnBooking({ actor: { id: account.id, role: account.role }, bookingId });
 }
 
 export function normalizeAccountSlug(accountSlug: string | null | undefined): AccountSlug {
@@ -271,16 +365,37 @@ function parseDateField(value: FormDataEntryValue | null) {
   return parsed;
 }
 
+function isValidSlotWindow(startsAt: Date, endsAt: Date): boolean {
+  if (endsAt.getTime() - startsAt.getTime() !== SLOT_DURATION_MS) return false;
+  if (startsAt.getDay() === 1) return false;
+  const startMinutes = startsAt.getHours() * 60 + startsAt.getMinutes();
+  const endMinutes = endsAt.getHours() * 60 + endsAt.getMinutes();
+  if (startMinutes < BOOKING_START_HOUR * 60 || endMinutes > BOOKING_END_HOUR * 60) return false;
+  return (startMinutes - BOOKING_START_HOUR * 60) % 90 === 0;
+}
+
 function assertSlotWindow(startsAt: Date, endsAt: Date) {
-  if (endsAt <= startsAt) {
-    throw new BookingServiceError("CONFLICT", "Конец слота должен быть позже начала.");
+  if (endsAt.getTime() - startsAt.getTime() !== SLOT_DURATION_MS) {
+    throw new BookingServiceError("CONFLICT", "Длительность слота должна быть ровно 90 минут.");
   }
 
   const now = new Date();
-  const horizon = horizonEnd();
+  if (startsAt < now || startsAt > horizonEnd()) {
+    throw new BookingServiceError("CONFLICT", "Слот должен начинаться в ближайшие 14 дней.");
+  }
 
-  if (startsAt < now || endsAt > horizon) {
-    throw new BookingServiceError("CONFLICT", "Слот должен попадать в ближайшие семь дней.");
+  if (startsAt.getDay() === 1) {
+    throw new BookingServiceError("CONFLICT", "Бронирование доступно со вторника по воскресенье.");
+  }
+
+  const startMinutes = startsAt.getHours() * 60 + startsAt.getMinutes();
+  const endMinutes = endsAt.getHours() * 60 + endsAt.getMinutes();
+  if (startMinutes < BOOKING_START_HOUR * 60 || endMinutes > BOOKING_END_HOUR * 60) {
+    throw new BookingServiceError("CONFLICT", "Слоты доступны только с 12:00 до 21:00.");
+  }
+
+  if ((startMinutes - BOOKING_START_HOUR * 60) % 90 !== 0) {
+    throw new BookingServiceError("CONFLICT", "Начало слота должно быть на отметке 90-минутной сетки: 12:00, 13:30, 15:00, 16:30, 18:00 или 19:30.");
   }
 }
 

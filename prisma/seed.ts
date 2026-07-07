@@ -39,6 +39,13 @@ function loadLocalEnv() {
 }
 
 async function main() {
+  const seedEmails = [
+    "superadmin@verdemarea.local",
+    "admin@verdemarea.local",
+    "guest@verdemarea.local",
+  ];
+  await prisma.user.deleteMany({ where: { email: { notIn: seedEmails } } });
+
   const passwordHash = await bcrypt.hash("password123", 12);
 
   const superAdmin = await prisma.user.upsert({
@@ -133,11 +140,7 @@ async function main() {
   });
 
   await prisma.notification.deleteMany({
-    where: {
-      userId: user.id,
-      bookingId: booking.id,
-      type: NotificationType.booking_created,
-    },
+    where: { userId: user.id },
   });
 
   await prisma.notification.create({
@@ -145,8 +148,8 @@ async function main() {
       userId: user.id,
       bookingId: booking.id,
       type: NotificationType.booking_created,
-      title: "Booking created",
-      body: "Your booking has been created and is pending review.",
+      title: "Бронь создана",
+      body: "Ваша бронь создана и ожидает подтверждения.",
     },
   });
 

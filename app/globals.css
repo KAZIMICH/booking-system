@@ -10,7 +10,7 @@ body {
 }
 
 body {
-  font-family: "Trebuchet MS", "Segoe UI", Arial, sans-serif;
+  font-family: var(--font-manrope), "Segoe UI", sans-serif;
   background: #08110d;
   color: #f8f5ef;
 }
